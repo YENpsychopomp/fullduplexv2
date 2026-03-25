@@ -1,0 +1,986 @@
+from __future__ import annotations
+import os
+import asyncio
+import json
+import io
+import wave
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime
+import uuid
+import requests
+from typing import Optional
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
+import logging
+from dotenv import load_dotenv
+import time
+from urllib.parse import urlsplit, urlunsplit
+from pydub import AudioSegment
+from pydub.utils import mediainfo
+from langchain_openai import AzureChatOpenAI
+from langchain.agents import create_agent
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+import base64
+# ==================== 導入自定義 TTS 模組 ====================
+from tts_handler import TTSProcessor, EdgeTTSProvider, MarkdownCleaner, TTSTextSplitter
+from audio_utils import AudioValidator, AudioProcessor, AudioQualityChecker
+from tts_config import EDGE_TTS_CONFIG, AUDIO_CONFIG, DEFAULTS, validate_config
+# from asr import generate_transcription
+
+load_dotenv()
+
+
+def _normalize_azure_endpoint(endpoint: str | None) -> str | None:
+    """將 Azure endpoint 正規化為 resource root，避免誤填完整 API 路徑導致 404。"""
+    if not endpoint:
+        return endpoint
+
+    raw = endpoint.strip()
+    parsed = urlsplit(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+
+    normalized = urlunsplit((parsed.scheme, parsed.netloc, "", "", "")).rstrip("/")
+    if parsed.path and parsed.path not in ("", "/"):
+        logger.warning(
+            "AZURE_OPENAI_ENDPOINT includes path '%s'; normalized to '%s'",
+            parsed.path,
+            normalized,
+        )
+    return normalized
+
+app = FastAPI(title="full-duplexV3", version="0.1.0")
+logger = logging.getLogger("uvicorn.error")
+AZURE_OPENAI_DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT") or os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME")
+AZURE_OPENAI_ENDPOINT = _normalize_azure_endpoint(os.getenv("AZURE_OPENAI_ENDPOINT"))
+AZURE_OPENAI_API_VERSION = os.getenv("OPENAI_API_VERSION")
+AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
+
+if not AZURE_OPENAI_DEPLOYMENT or not AZURE_OPENAI_ENDPOINT:
+    logger.warning("Azure OpenAI config is incomplete: deployment or endpoint is missing")
+elif not os.getenv("AZURE_OPENAI_DEPLOYMENT") and os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME"):
+    logger.info("Using AZURE_OPENAI_CHAT_DEPLOYMENT_NAME as Azure deployment")
+
+llm = AzureChatOpenAI(
+    azure_deployment=AZURE_OPENAI_DEPLOYMENT,
+    temperature=0.7,
+    max_tokens=None,
+    timeout=None,
+    max_retries=2,
+    azure_endpoint=AZURE_OPENAI_ENDPOINT,
+    api_version=AZURE_OPENAI_API_VERSION,
+    api_key=AZURE_OPENAI_API_KEY,
+)
+
+# === 固定 TTS 音色與輸出格式 ===
+# 音色固定（依需求）：zh-TW-YunJheNeural
+EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "zh-TW-YunJheNeural")
+
+EDGE_TTS_TRY_FORMATS = [
+    "webm-24khz-16kbitrate-mono-opus",
+    "webm-24khz-24kbitrate-mono-opus",
+    "audio-24khz-48kbitrate-mono-mp3",
+    "audio-16khz-32kbitrate-mono-mp3",
+]
+
+GROQ_API_URL = os.getenv(
+    "GROQ_API_URL",
+    "https://api.groq.com/openai/v1/audio/transcriptions"
+)
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY not found in environment variables")
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+STT_SILENCE_SECONDS = float(os.getenv("STT_SILENCE_SECONDS", "1.2"))
+STT_MIN_AUDIO_BYTES = int(os.getenv("STT_MIN_AUDIO_BYTES", "2048"))
+VAD_ENERGY_THRESHOLD = int(os.getenv("VAD_ENERGY_THRESHOLD", "-40")) # dBFS 音量閾值 (需視麥克風調整)
+SESSION_CLEANUP_INTERVAL_SECONDS = int(os.getenv("SESSION_CLEANUP_INTERVAL_SECONDS", "600"))
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "1800"))
+
+# 相關工具參數引入驗證
+if not validate_config():
+    logger.error("TTS 配置驗證失敗，請檢查配置文件")
+
+# 初始化 TTS 提供者
+tts_provider = EdgeTTSProvider(
+    voice=EDGE_TTS_CONFIG.get("voice", "zh-TW-YunJheNeural"),
+    output_dir=AUDIO_CONFIG.get("output_dir", "response")
+)
+
+# 初始化 TTS 處理器
+tts_processor = TTSProcessor(
+    tts_provider=tts_provider,
+    voice=EDGE_TTS_CONFIG.get("voice", "zh-TW-YunJheNeural"),
+    output_dir=AUDIO_CONFIG.get("output_dir", "response")
+)
+
+# 初始化音頻處理器
+audio_processor = AudioProcessor(
+    temp_dir=AUDIO_CONFIG.get("temp_dir", "temp_audio")
+)
+
+# 初始化音頻品質檢查器
+quality_checker = AudioQualityChecker()
+
+# 🔧 以 Edge TTS 生成語音檔（優先 WebM/Opus，失敗回退 MP3）
+async def synthesize_tts_edge(reply_text: str, record_id: str) -> tuple[str, str]:
+    """
+    使用 Edge TTS 將文字轉換為語音並保存為音檔
+    
+    **參考實現方式：**
+    - 參考 edge.py 的 text_to_speak() 方法
+    - 參考 base.py 的文本清理和分段邏輯
+    - 參考 connection.py 的 TTS 初始化方式
+    
+    **功能特點：**
+    1. 文本 Markdown 清理（移除標記，確保 TTS 輸出清晰）
+    2. 多格式支持（優先 WebM/Opus，自動回退 MP3）
+    3. 自動重試機制（若格式不支持則嘗試下一個）
+    4. 檔案驗證（確保生成的音檔有效且非空）
+    
+    Args:
+        reply_text: 要轉換的文本
+        record_id: 錄音 ID（用於檔案命名）
+        
+    Returns:
+        (status, filename_or_data)
+        - status: "completed"（成功）或 "error"（失敗）
+        - filename_or_data: 成功時為檔案名，失敗時為 None
+    """
+    try:
+        # 使用 TTS 處理器進行完整流程（包括文本清理、分段、生成）
+        status, filename = await tts_processor.process_text(reply_text, record_id)
+        
+        if status == "completed" and filename:
+            # 執行音頻品質檢查
+            filepath = os.path.join(AUDIO_CONFIG.get("output_dir", "response"), filename)
+            quality_result = quality_checker.check_audio_quality(filepath)
+            
+            if quality_result["is_valid"]:
+                logger.info(f"TTS 音頻品質檢查通過: {filename}")
+                return "completed", filename
+            else:
+                logger.warning(f"TTS 音頻品質問題: {quality_result['issues']}")
+                # 即使有警告，若檔案存在仍返回成功（由客戶端決定是否使用）
+                if os.path.exists(filepath):
+                    return "completed", filename
+        
+        return "error", None
+        
+    except Exception as e:
+        logger.error(f"TTS 生成失敗: {str(e)}", exc_info=True)
+        return "error", None
+
+# ==================== 核心 TTS 輔助函數 ====================
+def _split_tts_text(text: str, max_chars: int = 500) -> list:
+    """
+    將文本分段以適應 TTS API 的限制
+    
+    **參考實現：**
+    - 參考 base.py 的 _get_segment_text() 和標點符號分割邏輯
+    - 使用 TTSTextSplitter 類進行分段
+    
+    Args:
+        text: 要分段的文本
+        max_chars: 每段最大字符數
+    
+    Returns:
+        分段後的文本列表
+    """
+    return TTSTextSplitter.split_text(text, max_chars)
+
+class _HTTPOnlyStaticFiles:
+    def __init__(self, static_app: StaticFiles):
+        self._static_app = static_app
+
+    async def __call__(self, scope, receive, send):
+        """
+        對 StaticFiles 進行封裝，以確保只處理 HTTP 請求。
+        """
+        if scope.get("type") != "http":
+            if scope.get("type") == "websocket":
+                await send({"type": "websocket.close", "code": 1000})
+            return
+        await self._static_app(scope, receive, send)
+
+@dataclass
+class SessionState:
+    connected: bool = True
+    audio_header: bytes = b""
+    audio_buffer: bytearray = field(default_factory=bytearray)
+    audio_format: str = "pcm"
+    audio_ext: str = ".webm"
+    tts_header: bytes = b""
+    tts_buffer: bytearray = field(default_factory=bytearray)
+    tts_ext: str = ".webm"
+    stt_task: Optional[asyncio.Task] = None
+    system_prompt: str = ""
+    prompt_context: str = ""
+    paused_at: Optional[float] = None
+    last_speech_time: float = 0.0
+    is_speaking: bool = False
+    history: list[HumanMessage | AIMessage] = field(default_factory=list)
+    llm_speacking: bool = False
+        
+class SessionManager:
+    """
+    管理 WebSocket session 相關所有狀態。
+    """
+    def __init__(self):
+        self.sessions: dict[uuid.UUID, SessionState] = {}
+        self.history = []
+        self.history_limit = 20  # 每個 session 最多保留的歷史訊息數量
+
+    def open_session(self, session_id: uuid.UUID, system_prompt: str) -> None:
+        if session_id in self.sessions:
+            # 如果 session 已經存在，只更新連線狀態與 Prompt，保留歷史紀錄與緩衝
+            self.sessions[session_id].connected = True
+            self.sessions[session_id].system_prompt = system_prompt
+            self.sessions[session_id].paused_at = None
+        else:
+            # 新的 session 才實例化 SessionState
+            self.sessions[session_id] = SessionState(connected=True, system_prompt=system_prompt)
+
+    def _get_state(self, session_id: uuid.UUID) -> SessionState:
+        state = self.sessions.get(session_id)
+        if state is None:
+            state = SessionState(connected=True)
+            self.sessions[session_id] = state
+        return state
+
+    def closeSession(self, session_id: uuid.UUID) -> None:
+        state = self.sessions.pop(session_id, None)
+        if not state:
+            return
+        if state.stt_task and not state.stt_task.done():
+            state.stt_task.cancel()
+
+    @staticmethod
+    def _detect_audio_format(chunk: bytes) -> str:
+        """
+        以檔頭快速判斷前端送來的是 WAV 還是裸 PCM。
+        """
+        if len(chunk) >= 12 and chunk[:4] == b"RIFF" and chunk[8:12] == b"WAVE":
+            return "wav"
+        return "pcm"
+
+    @staticmethod
+    def _extract_wav_data_payload(chunk: bytes) -> bytes:
+        """
+        從 WAV 檔頭中找出 data chunk 並回傳純 PCM payload。
+        若格式不完整或找不到 data chunk，回傳空 bytes。
+        """
+        if len(chunk) < 12 or chunk[:4] != b"RIFF" or chunk[8:12] != b"WAVE":
+            return b""
+
+        offset = 12
+        total_len = len(chunk)
+
+        while offset + 8 <= total_len:
+            chunk_id = chunk[offset:offset + 4]
+            chunk_size = int.from_bytes(chunk[offset + 4:offset + 8], "little", signed=False)
+            data_start = offset + 8
+            data_end = min(data_start + chunk_size, total_len)
+
+            if chunk_id == b"data":
+                return chunk[data_start:data_end]
+
+            # WAV chunk 以 2 bytes 對齊，奇數長度需要補 1 byte padding。
+            offset = data_start + chunk_size + (chunk_size % 2)
+
+        return b""
+    
+    def pause_session(self, session_id: uuid.UUID) -> None:
+        state = self.sessions.get(session_id)
+        if state:
+            state.connected = False
+            state.paused_at = time.time()
+            if state.stt_task and not state.stt_task.done():
+                state.stt_task.cancel()
+
+    def cleanup_expired_sessions(self, now_ts: float, ttl_seconds: int) -> int:
+        """清理已 pause 且超過 TTL 的 session。"""
+        expired_session_ids = []
+        for session_id, state in list(self.sessions.items()):
+            if state.connected:
+                continue
+            if state.paused_at is None:
+                continue
+            if now_ts - state.paused_at >= ttl_seconds:
+                expired_session_ids.append(session_id)
+
+        for session_id in expired_session_ids:
+            self.closeSession(session_id)
+
+        return len(expired_session_ids)
+
+    def store_chunk(self, session_id: uuid.UUID, chunk: bytes) -> None:
+        """
+        儲存前端音訊資料：自動判斷 WAV/PCM，並統一緩存為 PCM bytes。
+        """
+        state = self._get_state(session_id)
+        MAX_BUFFER_SIZE = 10 * 1024 * 1024 # 10MB 保護限制
+
+        if not state.audio_buffer:
+            state.audio_format = self._detect_audio_format(chunk)
+            logger.info(f"Session {session_id} audio format detected: {state.audio_format}")
+
+        data_to_store = chunk
+        if state.audio_format == "wav":
+            if self._detect_audio_format(chunk) == "wav":
+                payload = self._extract_wav_data_payload(chunk)
+                if payload:
+                    logger.info(f"Session {session_id}, {len(chunk)}")
+                    data_to_store = payload
+                else:
+                    logger.warning(f"Session {session_id} received WAV header without data chunk payload")
+                    data_to_store = b""
+
+        if not data_to_store:
+            return
+        
+        if len(state.audio_buffer) + len(data_to_store) > MAX_BUFFER_SIZE:
+            logger.warning(f"Session {session_id} buffer overflow, clearing silence...")
+            state.audio_buffer.clear()
+            state.audio_format = "pcm"
+            
+        state.audio_buffer.extend(data_to_store)
+
+    def get_combined_audio(self, session_id: uuid.UUID) -> bytes:
+        """
+        純 PCM 專用：直接回傳目前的 Buffer，不需要再拼接 Header 了。
+        """
+        state = self.sessions.get(session_id)
+        return bytes(state.audio_buffer) if state else b""
+
+    def clear_audio_buffer(self, session_id: uuid.UUID, size: int = -1) -> None:
+        state = self.sessions.get(session_id)
+        if state:
+            if size == -1:
+                state.audio_buffer.clear()
+                state.audio_format = "pcm"
+            else:
+                del state.audio_buffer[:size]
+
+    def get_buffer_size(self, session_id: uuid.UUID) -> int:
+        state = self.sessions.get(session_id)
+        return len(state.audio_buffer) if state else 0
+
+    def get_audio_format(self, session_id: uuid.UUID) -> str:
+        state = self.sessions.get(session_id)
+        return state.audio_format if state else "pcm"
+
+    def store_tts_chunk(self, session_id: uuid.UUID, chunk: bytes, ext: str) -> None:
+        state = self._get_state(session_id)
+        if not state.tts_header:
+            state.tts_header = chunk
+            state.tts_ext = ext
+            state.tts_buffer.clear()
+        else:
+            max_buffer_size = 10 * 1024 * 1024
+            if len(state.tts_buffer) + len(chunk) > max_buffer_size:
+                logger.warning(f"Session {session_id} TTS buffer overflow, clearing old data")
+                state.tts_buffer.clear()
+            state.tts_buffer.extend(chunk)
+
+    def get_combined_tts_audio(self, session_id: uuid.UUID) -> tuple[bytes, str]:
+        state = self.sessions.get(session_id)
+        if not state:
+            return b"", ".webm"
+        return state.tts_header + bytes(state.tts_buffer), state.tts_ext
+
+    def clear_tts_audio_buffer(self, session_id: uuid.UUID, size: int = -1) -> None:
+        state = self.sessions.get(session_id)
+        if not state:
+            return
+        if size == -1:
+            state.tts_header = b""
+            state.tts_buffer.clear()
+            return
+        if size <= len(state.tts_header):
+            state.tts_header = state.tts_header[size:]
+            return
+        buffer_offset = size - len(state.tts_header)
+        state.tts_header = b""
+        del state.tts_buffer[:buffer_offset]
+
+    def set_stt_task(self, session_id: uuid.UUID, task: asyncio.Task) -> None:
+        state = self._get_state(session_id)
+        state.stt_task = task
+
+    def get_prompt_context(self, session_id: uuid.UUID) -> str:
+        state = self.sessions.get(session_id)
+        return state.prompt_context if state else ""
+    
+    def set_prompt_context(self, session_id: uuid.UUID, context: str) -> None:
+        state = self.sessions.get(session_id)
+        if state:
+            state.prompt_context = context
+
+    def mark_speaking(self, session_id: uuid.UUID, now_ts: float) -> None:
+        state = self._get_state(session_id)
+        state.is_speaking = True
+        state.last_speech_time = now_ts
+
+    def get_vad_state(self, session_id: uuid.UUID, now_ts: float) -> tuple[bool, float]:
+        state = self.sessions.get(session_id)
+        if not state:
+            return False, now_ts
+        speaking = state.is_speaking
+        last_ts = state.last_speech_time if state.last_speech_time > 0 else now_ts
+        return speaking, last_ts
+
+    def reset_speaking(self, session_id: uuid.UUID) -> None:
+        state = self.sessions.get(session_id)
+        if state:
+            state.is_speaking = False
+    
+    def get_session_history(self, session_id: uuid.UUID) -> list[tuple[str, str]]:
+        state = self.sessions.get(session_id)
+        if not state:
+            return []
+        # 這裡簡單將 prompt_context 當作最新的 user 輸入，AI 回應則從歷史中推斷（實際應用中可改為更完整的對話歷史管理）
+        return state.history
+    
+    def add_session_message(self, session_id: uuid.UUID, role: str, msg: str) -> None:
+        state = self.sessions.get(session_id)
+        if not state:
+            return
+        if role == "user":
+            state.history.append(HumanMessage(content=msg))
+        elif role == "ai":
+            state.history.append(AIMessage(content=msg))
+        # 限制歷史長度 
+        if len(state.history) > self.history_limit:
+            state.history = state.history[-self.history_limit:]
+    
+    def session_exists(self, session_id: uuid.UUID) -> bool:
+        return session_id in self.sessions
+    
+    def get_session_llm_speaking(self, session_id: uuid.UUID) -> bool:
+        state = self.sessions.get(session_id)
+        return state.llm_speacking if state else False
+    
+    def set_session_llm_speaking(self, session_id: uuid.UUID, speaking: bool) -> None:
+        state = self.sessions.get(session_id)
+        if state:
+            state.llm_speacking = speaking
+
+session_manager = SessionManager()
+session_cleanup_task: Optional[asyncio.Task] = None
+
+def _guess_mime_by_ext(ext: str) -> str:
+    """根據副檔名猜測 MIME 類型，這對於向 GROQ API 發送正確的文件類型很重要。"""
+    if ext == ".wav":
+        return "audio/wav"
+    if ext == ".webm":
+        return "audio/webm"
+    if ext == ".ogg":
+        return "audio/ogg"
+    if ext == ".mp3":
+        return "audio/mpeg"
+    return "application/octet-stream"
+
+
+def _pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, sample_width: int = 2, channels: int = 1) -> bytes:
+    """將裸 PCM bytes 封裝為 WAV bytes。"""
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(sample_width)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm_bytes)
+    return wav_buffer.getvalue()
+
+def _store_tts_chunk(session_id: uuid.UUID, chunk: bytes, ext: str) -> None:
+    """將生成的 TTS 音訊分塊存入 session 狀態。"""
+    session_manager.store_tts_chunk(session_id, chunk, ext)
+
+def _save_session_audio_snapshot(session_id: uuid.UUID, audio_bytes: bytes, ext: str) -> str:
+    """將本次連線期間的音訊獨立存檔到 temp_audio。"""
+    output_dir = AUDIO_CONFIG.get("temp_dir", "temp_audio")
+    os.makedirs(output_dir, exist_ok=True)
+
+    safe_ext = ext if ext else ".webm"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"{session_id}_{timestamp}{safe_ext}"
+    filepath = os.path.join(output_dir, filename)
+
+    with open(filepath, "wb") as f:
+        f.write(audio_bytes)
+
+    return filepath
+
+def _cache_tts_file_to_session(session_id: uuid.UUID, filepath: str) -> tuple[int, str]:
+    """將 TTS 檔案分塊存入 SessionManager，回傳總長度與副檔名。"""
+    with open(filepath, "rb") as f:
+        file_bytes = f.read()
+
+    ext = os.path.splitext(filepath)[1].lower() or ".webm"
+    session_manager.clear_tts_audio_buffer(session_id)
+
+    if not file_bytes:
+        return 0, ext
+
+    chunk_size = 32 * 1024
+    for idx in range(0, len(file_bytes), chunk_size):
+        _store_tts_chunk(session_id, file_bytes[idx: idx + chunk_size], ext)
+
+    combined, stored_ext = session_manager.get_combined_tts_audio(session_id)
+    return len(combined), stored_ext
+
+async def _send_tts_audio_via_ws(ws: WebSocket, session_id: uuid.UUID) -> None:
+    """將 session 中暫存的 TTS 音訊以 binary chunks 經由 WS 回傳前端。"""
+    logger.info(f"Sending TTS audio via WebSocket for session: {session_id}")
+    tts_bytes, ext = session_manager.get_combined_tts_audio(session_id)
+    if not tts_bytes:
+        raise RuntimeError("empty tts buffer")
+
+    try:
+        await _safe_ws_send(ws, {
+            "type": "tts.started",
+            "session": str(session_id),
+            "ext": ext,
+            "mime": _guess_mime_by_ext(ext),
+            "size": len(tts_bytes),
+        })
+
+        chunk_size = 32 * 1024
+        for idx in range(0, len(tts_bytes), chunk_size):
+            await ws.send_bytes(tts_bytes[idx: idx + chunk_size])
+
+        await _safe_ws_send(ws, {
+            "type": "tts.completed",
+            "session": str(session_id),
+            "ext": ext,
+            "size": len(tts_bytes),
+        })
+    except (WebSocketDisconnect, RuntimeError):
+        # 傳輸中途斷線，安靜處理即可
+        pass
+
+async def _stream_tts_file_as_opus(ws: WebSocket, tts_filepath: str, session_id: uuid.UUID) -> bool:
+    """讀取 TTS 實體檔案，轉為 24k PCM 後編碼成 Opus 分包串流給前端。"""
+    process: subprocess.Popen | None = None
+    try:
+        await ws.send_text("TTS_BEGIN")
+        logger.info(f"Sent TTS_BEGIN for session={session_id}")
+
+        cmd = [
+            "ffmpeg",
+            "-i", tts_filepath,
+            "-f", "s16le",
+            "-acodec", "pcm_s16le",
+            "-ac", "1",
+            "-ar", "24000",
+            "pipe:1",
+        ]
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+
+        try:
+            import opuslib
+        except ImportError:
+            logger.warning("opuslib missing")
+            return False
+
+        encoder = opuslib.Encoder(24000, 1, opuslib.APPLICATION_VOIP)
+        encoder.bitrate = 16000
+        frame_size = 480
+        bytes_per_frame = frame_size * 2
+
+        if process.stdout is None:
+            raise RuntimeError("ffmpeg stdout pipe is not available")
+
+        while True:
+            pcm_data = process.stdout.read(bytes_per_frame)
+            if len(pcm_data) < bytes_per_frame:
+                break
+            opus_packet = encoder.encode(pcm_data, frame_size)
+            await ws.send_bytes(opus_packet)
+            await asyncio.sleep(0.018)
+
+        process.wait(timeout=5)
+        return True
+
+    except WebSocketDisconnect:
+        logger.warning(f"Client disconnected during TTS streaming (session={session_id})")
+        return False
+    except Exception as e:
+        logger.error(f"TTS streaming failed (session={session_id}): {e}", exc_info=True)
+        return False
+    finally:
+        if process and process.poll() is None:
+            process.terminate()
+        try:
+            await ws.send_text("TTS_END")
+        except Exception:
+            pass
+
+def _transcribe_audio_bytes(audio_bytes: bytes, prompt: str = "") -> dict:
+    # logger.info(f"Sending audio to Local ASR: {len(audio_bytes)} bytes")
+    # text = generate_transcription(audio_bytes)
+    # if not text:
+    #     logger.warning("Local ASR returned empty text or encountered an error.")
+    # logger.info(f"Local STT text: {text[:200]}")    
+    # return {
+    #     "text": text,
+    #     "raw": {"text": text, "model": "local-breeze-asr-25"}
+    # }
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not configured")
+
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    data = {
+        "model": GROQ_STT_MODEL,
+        "response_format": "verbose_json",
+        "temperature": 0,
+    }
+    cleaned_prompt = (prompt or "").strip()
+    if cleaned_prompt:
+        data["prompt"] = cleaned_prompt[:500]
+
+    ext = ".wav"
+    wav_bytes = _pcm_to_wav_bytes(audio_bytes, sample_rate=48000, sample_width=2, channels=1)
+    filename = f"audio{ext}"
+    bio = io.BytesIO(wav_bytes)
+    files = {
+        "file": (filename, bio, _guess_mime_by_ext(ext)),
+    }
+    logger.info(
+        f"Sending audio to GROQ STT API: pcm_bytes={len(audio_bytes)}, wav_bytes={len(wav_bytes)}, ext={ext}, prompt_len={len(cleaned_prompt)}"
+    )
+    resp = requests.post(
+        GROQ_API_URL,
+        headers=headers,
+        data=data,
+        files=files,
+        timeout=90,
+    )
+    if not resp.ok:
+        detail = (resp.text or "").strip()
+        raise RuntimeError(f"groq stt failed: {resp.status_code} {detail[:500]}")
+    body = resp.json()
+    if not isinstance(body, dict):
+        raise RuntimeError("unexpected STT response format")
+    text = (body.get("text") or "").strip()
+    logger.info(f"GROQ STT API response: text_len={len(text)}, full_response_keys={list(body.keys())}")
+    logger.info(f"text: {text[:200]}")
+    return {
+        "text": text,
+        "raw": body,
+    }
+
+def _analyze_speech_state(audio_bytes: bytes) -> tuple[bool, bool]:
+    """
+    純 PCM 專用的智慧語音狀態分析
+    回傳值: (is_speaking_now, is_speech_finished)
+    - is_speaking_now: 當下是否有發出聲音 (用於即時打斷 AI)
+    - is_speech_finished: 是否已經講完話並停頓了 1.2 秒 (用於觸發 STT)
+    """
+    # === 核心參數設定 ===
+    VAD_THRESHOLD = -40.0  # 噪音門檻 (dBFS)。高於此值視為人聲，可依據麥克風收音狀況調整 (-35.0 到 -45.0)
+    PAUSE_MS = 1200        # 判定講話結束的停頓時間 (毫秒)
+    MIN_SPEECH_MS = 300    # 避免短暫雜音(如咳嗽/敲擊)被當成講話的最短長度
+    
+    # 檢查長度是否足夠基本判斷 (100ms 約為 4800 bytes @ 24kHz, 16bit, 單聲道)
+    if len(audio_bytes) < 4800:
+        return False, False
+        
+    try:
+        # 將純二進位轉換為 PyDub AudioSegment
+        audio = AudioSegment(data=audio_bytes, sample_width=2, frame_rate=24000, channels=1)
+        total_ms = len(audio)
+        recent_audio = audio[-100:]
+        is_speaking_now = recent_audio.max_dBFS >= VAD_THRESHOLD
+        
+        # 2. 判斷「是否已經講完且停頓」
+        is_speech_finished = False
+        
+        # 緩衝區必須大於 (停頓時間 + 最短說話時間) 才有判斷價值
+        if total_ms >= (PAUSE_MS + MIN_SPEECH_MS):
+            # 取得最後 1.2 秒的停頓區段
+            trailing_audio = audio[-PAUSE_MS:]
+            # 取得 1.2 秒之前的實際發聲區段
+            speaking_audio = audio[:-PAUSE_MS]
+            
+            # 條件 A: 最後 1.2 秒的峰值音量，是不是都低於環境音門檻？ (確實停頓了)
+            is_paused = trailing_audio.max_dBFS < VAD_THRESHOLD
+            
+            # 條件 B: 停頓之前，是不是真的有講話？ (避免長時間沒講話的純底噪累積觸發 STT)
+            has_spoken_before = speaking_audio.max_dBFS >= VAD_THRESHOLD
+            
+            if is_paused and has_spoken_before:
+                is_speech_finished = True
+
+        return is_speaking_now, is_speech_finished
+        
+    except Exception as e:
+        logger.error(f"Speech analysis error: {e}", exc_info=True)
+        return False, False
+
+def _llm_respond(session_id: uuid.UUID, text: str) -> str:
+    """
+    使用 Azure OpenAI 生成回應，並返回生成的文本。
+    conversation_history 是一個 (user, ai) 的列表，用於構建對話上下文。
+    """
+    logger.info(f"Invoking LLM for session {session_id} with input text length {len(text)}")
+    state = session_manager.sessions.get(session_id)
+    if not state:
+        logger.error(f'Session {session_id} not found state, error from "_llm_respond"')
+        return ""
+    history = state.history
+    system_prompt = state.system_prompt
+    messages = [SystemMessage(content=system_prompt), *history, HumanMessage(content=text)]
+    try:
+        result = llm.invoke(messages)
+    except Exception as e:
+        err_msg = (
+            "azure llm invoke failed "
+            f"(endpoint={AZURE_OPENAI_ENDPOINT}, deployment={AZURE_OPENAI_DEPLOYMENT}): {e}"
+        )
+        logger.error(err_msg, exc_info=True)
+        raise RuntimeError(err_msg) from e
+
+    if result and result.content:
+        content = result.content if isinstance(result.content, str) else str(result.content)
+        session_manager.add_session_message(session_id, "user", text)
+        session_manager.add_session_message(session_id, "ai", content)
+        return content
+    logger.error(f'LLM response is empty or invalid for session {session_id}')
+    return ""
+
+async def _safe_ws_send(ws: WebSocket, payload: dict) -> None:
+    """安全地發送 WebSocket 訊息，若連線已斷開則忽略"""
+    try:
+        await ws.send_text(json.dumps(payload, ensure_ascii=False))
+    except (WebSocketDisconnect, RuntimeError):
+        # 客戶端已斷線，無需處理
+        pass
+
+async def _process_ai_pipeline(
+    ws: WebSocket, 
+    session_id: uuid.UUID, 
+    audio_bytes: bytes,
+    combined_prompt: str, 
+    system_prompt: str,
+    current_buffer_size: int
+) -> None:
+    try:
+        logger.info(f"Starting AI pipeline for session {session_id} with audio size {len(audio_bytes)} bytes and prompt length {len(combined_prompt)}")
+        # === 1. STT 階段 ===
+        session_manager.set_session_llm_speaking(session_id, True)
+        result = await asyncio.to_thread(_transcribe_audio_bytes, audio_bytes, combined_prompt)
+        text = result.get("text", "").strip()
+        session_manager.set_prompt_context(session_id, text)
+        # 精準刪除剛才拿去處理的音訊，保留用戶可能剛說的新話
+        session_manager.clear_audio_buffer(session_id, current_buffer_size)
+        
+        if not text:
+            return
+
+        logger.info(f"STT result for session {session_id}: {text[:200]}")
+        await _safe_ws_send(ws, {"type": "stt.result", "session": str(session_id), "text": text})
+        await _safe_ws_send(ws, {"type": "llm.started", "session": str(session_id)})
+
+        # === 2. LLM 階段 ===
+        llm_text = await asyncio.to_thread(_llm_respond, session_id, text)
+        if not llm_text:
+            await _safe_ws_send(ws, {"type": "llm.error", "session": str(session_id), "message": "empty llm response"})
+            logger.error(f"LLM returned empty response for session {session_id}")
+            session_manager.set_session_llm_speaking(session_id, False)
+            return
+            
+        await _safe_ws_send(ws, {"type": "llm.result", "session": str(session_id), "text": llm_text})
+
+        # === 3. TTS 階段 ===
+        tts_status, tts_filename = await synthesize_tts_edge(llm_text, str(session_id))
+        if tts_status == "completed" and tts_filename:
+            output_dir = AUDIO_CONFIG.get("output_dir", "response")
+            tts_path = os.path.join(output_dir, tts_filename)
+            if not os.path.exists(tts_path):
+                raise RuntimeError("generated tts file not found")
+
+            try:
+                streamed = await _stream_tts_file_as_opus(ws, tts_path, session_id)
+                if not streamed:
+                    logger.warning(f"TTS stream did not complete successfully for session {session_id}")
+            finally:
+                try:
+                    if os.path.exists(tts_path):
+                        # os.remove(tts_path)
+                        logger.info(f"Deleted temp TTS file: {tts_path}")
+                except Exception as e:
+                    logger.warning(f"Failed to delete TTS file {tts_path}: {e}")
+
+    except Exception as e:
+        logger.error(f"Pipeline failed for session {session_id}: {e}")
+        await _safe_ws_send(ws, {"type": "error", "session": str(session_id), "message": str(e)})
+        session_manager.set_session_llm_speaking(session_id, False)
+
+async def _vad_stt_loop(ws: WebSocket, session_id: uuid.UUID, system_prompt: str) -> None:
+    """
+    以高頻率 (0.25s) 監控音頻狀態，基於聲波能量精準決定何時觸發 STT 與打斷。
+    """
+
+    while True:
+        await asyncio.sleep(0.25)
+
+        buffer_size = session_manager.get_buffer_size(session_id)
+        if buffer_size < STT_MIN_AUDIO_BYTES:
+            continue
+
+        audio_bytes = session_manager.get_combined_audio(session_id)
+        is_speaking_now, is_speech_finished = await asyncio.to_thread(_analyze_speech_state, audio_bytes)
+        
+        current_time = time.time()
+        llm_speaking = session_manager.get_session_llm_speaking(session_id)
+
+        # 🎯 情況 A：使用者「正在講話」
+        if is_speaking_now:
+            logger.info(f"Session {session_id} detected speech presence, buffer size: {buffer_size} bytes")
+            session_manager.mark_speaking(session_id, current_time)
+
+            if llm_speaking:
+                logger.info(f"偵測到人聲！觸發打斷 (Session: {session_id})")
+                session_manager.clear_tts_audio_buffer(session_id)
+                session_manager.clear_audio_buffer(session_id)
+                session_manager.set_session_llm_speaking(session_id, False)
+                await _safe_ws_send(ws, {"type": "interrupt", "session": str(session_id)})
+            continue # 還在講話，繼續收集聲音，跳過這回合
+
+        # 🎯 情況 B：使用者「講完且停頓」，且 AI 沒在說話
+        if is_speech_finished and not llm_speaking:
+            session_manager.reset_speaking(session_id)
+            current_buffer_size = session_manager.get_buffer_size(session_id)
+            
+            await _safe_ws_send(ws, {"type": "stt.started", "session": str(session_id)})
+
+            context_text = session_manager.get_prompt_context(session_id)
+            combined_prompt = f"{system_prompt} {context_text}".strip()
+
+            logger.info(f"確定停頓滿 1.2 秒，送出長度 {current_buffer_size} bytes 音訊至 STT")
+
+            await _process_ai_pipeline(
+                ws, session_id, audio_bytes, combined_prompt, system_prompt, current_buffer_size
+            )
+
+async def _ws_loop(ws: WebSocket, session_id: uuid.UUID, system_prompt: str) -> None:
+    """
+    這是 WebSocket 循環處理函數，用於處理與客戶端的連接和消息。
+    """
+    session_manager.open_session(session_id, system_prompt)
+    logger.info(f"New WebSocket connection: session {session_id} created with system prompt: {system_prompt}")
+    await _safe_ws_send(ws, {"type": "session", "session": str(session_id)})
+
+    # STT 改由後端固定週期觸發，不再由前端控制。
+    session_manager.set_stt_task(session_id, asyncio.create_task(_vad_stt_loop(ws, session_id, system_prompt)))
+    
+    try:
+        while True:
+            try:
+                message = await ws.receive()
+            except RuntimeError as e:
+                # Starlette raises when receive() is called after a disconnect was already received.
+                if "disconnect" in str(e).lower():
+                    break
+                raise
+
+            msg_type_ws = message.get("type")
+            if msg_type_ws == "websocket.disconnect":
+                break
+
+            data_bytes = message.get("bytes")
+            data_text = message.get("text")
+            
+            # 🎤 1. 處理純 PCM 二進位數據 (前端 ws.send(pcmData) 會走到這裡)
+            if isinstance(data_bytes, (bytes, bytearray)):
+                session_manager.store_chunk(session_id, bytes(data_bytes))
+                continue
+
+            # 如果不是二進位，也不是文字，就跳過
+            if not isinstance(data_text, str):
+                continue
+
+            try:
+                msg = json.loads(data_text)
+            except json.JSONDecodeError:
+                await _safe_ws_send(ws, {"type": "error", "message": "invalid json"})
+                continue
+            
+            if isinstance(msg, dict):
+                msg_type = msg.get("type")
+                if msg_type == "ping":
+                    await _safe_ws_send(ws, {"type": "pong", "session": str(session_id), "ts": datetime.now().isoformat()})
+                    continue
+                elif msg_type == "tts.played":
+                    logger.info(f"Received TTS played confirmation, clearing ALL buffers")
+                    session_manager.clear_tts_audio_buffer(session_id) # 清空輸出的語音
+                    session_manager.clear_audio_buffer(session_id)     # 🌟 新增：清空錄進去的回音緩衝！
+                    session_manager.set_session_llm_speaking(session_id, False)
+
+    except WebSocketDisconnect:
+        logger.warning(f"WebSocket disconnected: session {session_id} closed")
+        
+    finally:
+        # 🌟 斷線時的清理與存檔工作
+        audio_bytes = session_manager.get_combined_audio(session_id)
+        if audio_bytes:
+            # 存檔時直接指定為 .pcm 副檔名
+            saved_path = _save_session_audio_snapshot(session_id, audio_bytes, ".pcm")
+            logger.info(f"Saved session audio snapshot: {saved_path}")
+            
+        # 暫停 session 以防記憶體洩漏 (Memory Leak)
+        session_manager.pause_session(session_id)
+        logger.info(f"Active sessions: {len(session_manager.sessions)}")
+
+@app.websocket("/ws/new")
+async def ws_new_session(ws: WebSocket) -> None:
+    """新的會話連接，連線後等待前端傳送初始化 JSON 設定。"""
+    await ws.accept()
+    
+    try:
+        # 連線成功後，等待前端發送的第一筆 JSON 資料
+        init_data = await ws.receive_json()
+        system_prompt = init_data.get("system_prompt", "你是一個有用的助手")
+    except Exception as e:
+        logger.error(f"無法接收初始化設定: {e}")
+        await ws.close(code=1003, reason="Missing initial configuration")
+        return
+
+    session_id = uuid.uuid4()
+    await _ws_loop(ws, session_id, system_prompt)
+
+
+@app.websocket("/ws/resume/{session_id}")
+async def ws_existing_session(ws: WebSocket, session_id: str) -> None:
+    """已存在的會話連接 (斷線重連)"""
+    await ws.accept()
+    try:
+        uid = uuid.UUID(session_id)
+    except Exception:
+        await _safe_ws_send(ws, {"type": "error", "message": f"invalid session uuid: {session_id}"})
+        await ws.close(code=1008)
+        return
+
+    try:
+        init_data = await ws.receive_json()
+        system_prompt = init_data.get("system_prompt", "你是一個有用的助手,以簡短的文字回覆")
+    except Exception:
+        system_prompt = "你是一個有用的助手"
+    session_exists = session_manager.session_exists(uid)
+    if not session_exists:
+        await _safe_ws_send(ws, {"type": "resume.error", "message": f"session {session_id} not found for resuming"})
+        await ws.close(code=1008)
+        return
+    await _ws_loop(ws, uid, system_prompt)
+
+# 掛載 frontend 資料夾為根目錄
+app.mount("/", _HTTPOnlyStaticFiles(StaticFiles(directory="../frontend", html=True)), name="frontend")
+app.mount("/audio", _HTTPOnlyStaticFiles(StaticFiles(directory="../backend/response", html=False)), name="audio")
